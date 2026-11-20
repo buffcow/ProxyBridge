@@ -33,7 +33,7 @@ curl -Lo deploy.sh https://raw.githubusercontent.com/InterceptSuite/ProxyBridge/
 ```
 
 This script will:
-- Download the latest release from GitHub into a private temporary directory and check its SHA-256 against the `.sha256` file of the release (it stops if they differ, or if the release has none, unless run as `sudo env PB_ALLOW_UNVERIFIED=1 bash deploy.sh`)
+- Download the latest release from GitHub into a private temporary directory and check its SHA-256 against the digest GitHub shows for the release asset (it stops if they differ, or if there is none, unless run as `sudo env PB_ALLOW_UNVERIFIED=1 bash deploy.sh`)
 - Refuse an archive with absolute paths or `..`
 - Run the archive's own `setup.sh`, which does the rest (so there is one installer): detect your distribution, install GTK3 if the GUI is included and it is missing, copy the programs and library, create the group and the service, update the library cache and verify
 - `sudo env PB_NO_GROUP_USER=1 ./setup.sh` keeps the installer from adding the invoking user to the group `proxybridge`
@@ -50,11 +50,11 @@ This script will:
 
 **From GitHub Releases:**
 
-1. Download the latest `ProxyBridge-Linux-vX.X.X.tar.gz` from the [Releases](https://github.com/InterceptSuite/ProxyBridge/releases) page
+1. Download the latest archive for your machine from the [Releases](https://github.com/InterceptSuite/ProxyBridge/releases) page: `ProxyBridge-Linux-x64-vX.X.X.tar.gz` for x86_64, `ProxyBridge-Linux-arm64-vX.X.X.tar.gz` for arm64 (aarch64). `deploy.sh` picks the right one by itself; `setup.sh` refuses an archive built for the other architecture.
 2. Extract the archive:
    ```bash
-   tar -xzf ProxyBridge-Linux-vX.X.X.tar.gz
-   cd ProxyBridge-Linux-vX.X.X
+   tar -xzf ProxyBridge-Linux-x64-vX.X.X.tar.gz
+   cd ProxyBridge-Linux-x64-vX.X.X
    ```
 3. Run the setup script with root privileges:
    ```bash
@@ -98,6 +98,36 @@ Loading eBPF programs needs root, but the window does not. ProxyBridge is split 
 ProxyBridgeGUI              # as yourself; no sudo
 ```
 
+<p align="center">
+  <img src="../img/Linux/Connections.png" alt="ProxyBridge Linux main window" width="800"/>
+  <br/>
+  <em>Main window: connection log</em>
+</p>
+
+<p align="center">
+  <img src="../img/Linux/Proxy-Server.png" alt="Proxy settings" width="800"/>
+  <br/>
+  <em>Proxy settings and the five-step proxy test</em>
+</p>
+
+<p align="center">
+  <img src="../img/Linux/Proxy-Rules.png" alt="Proxy rules" width="800"/>
+  <br/>
+  <em>Proxy rules</em>
+</p>
+
+<p align="center">
+  <img src="../img/Linux/Rule-Editor.png" alt="Rule editor" width="500"/>
+  <br/>
+  <em>Add or edit a rule: IP networks and domain names in one list</em>
+</p>
+
+<p align="center">
+  <img src="../img/Linux/Live-Connection.png" alt="Live connections" width="800"/>
+  <br/>
+  <em>Live Connections: proxied connections and UDP flows right now</em>
+</p>
+
 The GTK3-based GUI provides:
 - Proxy configuration (SOCKS5/HTTP with authentication)
 - Visual rule management with process selection
@@ -111,6 +141,12 @@ The GTK3-based GUI provides:
 
 
 ### Command Line Interface (CLI)
+
+<p align="center">
+  <img src="../img/Linux/Proxy-CLI.png" alt="ProxyBridge Linux CLI" width="700"/>
+  <br/>
+  <em>The CLI running a profile</em>
+</p>
 
 The CLI takes the same options as the Windows CLI. Everything else (proxies, rules, DNS via proxy, connection-log setting) lives in a **profile**, which you build in the GUI (or write by hand) and run with `--profile`.
 
@@ -360,7 +396,7 @@ ProxyBridge hooks the **socket calls** (`connect()`, `sendmsg()`, `recvmsg()`) w
 
 ### Requirements
 
-- Linux kernel 5.11+ with BTF and cgroup v2 (to run); GCC, Make, **clang** and **bpftool** (to build the eBPF object and skeleton)
+- x86_64 or arm64 (aarch64) machine; Linux kernel 5.11+ with BTF and cgroup v2 (to run); GCC, Make, **clang** and **bpftool** (to build the eBPF object and skeleton)
 - Development libraries:
   - curl and bzip2 (the first build downloads pinned, checksum-verified libbpf, libelf (elfutils) and zlib sources, builds them
     as static libraries into `~/.cache/proxybridge`, and links them in: the library and the command line program need only glibc
@@ -369,7 +405,7 @@ ProxyBridge hooks the **socket calls** (`connect()`, `sendmsg()`, `recvmsg()`) w
   - pkg-config
 
 Binaries are built against a glibc 2.34 baseline (Ubuntu 22.04, Debian 12, RHEL 9 and newer run them), with LTO, FORTIFY_SOURCE=3,
-full RELRO, BIND_NOW, PIE, stack protector and CET flags; `Linux/tests/check_binaries.sh` audits this on every build (issue #146).
+full RELRO, BIND_NOW, PIE, stack protector and CET (x86_64) or branch-protection (arm64) flags; `Linux/tests/check_binaries.sh` audits this on every build (issue #146).
 
 ### Building
 
@@ -494,7 +530,7 @@ sudo ldconfig
 
 **Cleanup after crash:** nothing to do. ProxyBridge attaches its eBPF programs through BPF links, which the kernel removes when the process exits or crashes (traffic then flows normally, see [Security model](#security-model)). To check: `sudo bpftool cgroup tree /sys/fs/cgroup` should list no `pb_*` programs.
 
-**Verifying a download:** every release carries a `.sha256` file next to the tarball: `sha256sum -c ProxyBridge-Linux-v*.tar.gz.sha256`.
+**Verifying a download:** GitHub shows a SHA-256 digest next to each release asset; compare it with `sha256sum ProxyBridge-Linux*-v*.tar.gz`.
 
 ## License
 
@@ -523,6 +559,7 @@ sudo ./e2e_rules_diff.sh                          # random rule sets vs an indep
 sudo ./e2e_logging.sh                             # connection log: de-duplication, log-every-connection, one line per decision (root)
 ./e2e_checker.sh                                  # the proxy check against working and broken proxies (no root)
 sudo ./gui_ui.sh                                  # drives the real windows and dialogs: proxies, rules, profiles, file choosers, menus, engine - once with its own engine and once through a service (root, needs broadwayd)
+sudo ./e2e_btrfs.sh                               # programs that live on Btrfs (Fedora's default): its per-subvolume stat() device must not defeat rules, DIRECT and the UDP sender check (root, needs mkfs.btrfs and a loop device; skips otherwise)
 sudo ./e2e_daemon.sh                              # the service: protocol and random garbage, access control by group, profile store, engine control, live connections, batch, Start at Boot (root)
 sudo ./e2e_service.sh                             # the service under real systemd with the installer's exact unit: sandbox, eBPF, crash and restart, stop (root, systemd)
 sudo ./gui_service.sh                             # the shipped GUI run by an unprivileged user in front of a real service (root, needs broadwayd and setpriv)
