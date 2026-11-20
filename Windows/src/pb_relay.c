@@ -907,7 +907,7 @@ DWORD WINAPI transfer_handler(LPVOID arg)
 #define RELAY_BUF_SIZE   65536
 #define RELAY_POOL_KEEP  256            // free buffers kept for reuse; more are freed
 
-enum { RS_WAIT = 0, RS_READ, RS_SEND };
+enum { RS_START = 0, RS_WAIT, RS_READ, RS_SEND };
 
 typedef struct RELAY_CONN RELAY_CONN;
 typedef struct {
@@ -1045,6 +1045,9 @@ static DWORD WINAPI relay_worker(LPVOID arg)
         BOOL posted = TRUE;
         switch (d->state)
         {
+        case RS_START:                                 // handoff from the short-lived handshake thread
+            posted = relay_post_wait(d);
+            break;
         case RS_WAIT:                                  // data or a close is pending: read it for real
             posted = relay_post_read(d);
             break;
@@ -1134,9 +1137,14 @@ BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta)
     LeaveCriticalSection(&g_relay_lock);
     InterlockedIncrement(&g_active_relays);
 
-    // Both directions start idle (no buffers); the first byte or close wakes them.
-    if (!relay_post_wait(&rc->dir[0])) relay_dir_end(&rc->dir[0]);
-    if (!relay_post_wait(&rc->dir[1])) relay_dir_end(&rc->dir[1]);
+    // Winsock can cancel a pending receive when the issuing thread exits. Let
+    // the long-lived workers issue the first receive as well as subsequent I/O.
+    for (int i = 0; i < 2; i++)
+    {
+        RELAY_DIR *d = &rc->dir[i];
+        d->state = RS_START;
+        if (!PostQueuedCompletionStatus(g_iocp, 0, 0, &d->ov)) relay_dir_end(d);
+    }
     return TRUE;
 }
 

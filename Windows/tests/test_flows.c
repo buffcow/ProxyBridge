@@ -37,6 +37,22 @@ static BOOL make_pair(SOCKET* a, SOCKET* b)
 static BOOL send_n(SOCKET s, int n) { char buf[4096]; memset(buf, 'x', sizeof buf); while (n > 0) { int c = n > (int)sizeof buf ? (int)sizeof buf : n; int r = send(s, buf, c, 0); if (r <= 0) return FALSE; n -= r; } return TRUE; }
 static BOOL recv_n_bytes(SOCKET s, int n) { char buf[4096]; while (n > 0) { int r = recv(s, buf, n > (int)sizeof buf ? (int)sizeof buf : n, 0); if (r <= 0) return FALSE; n -= r; } return TRUE; }
 
+typedef struct {
+    SOCKET client, proxy;
+    FLOW_META *meta;
+} RELAY_HANDOFF;
+
+static DWORD WINAPI handshake_thread(LPVOID arg)
+{
+    RELAY_HANDOFF *handoff = (RELAY_HANDOFF *)arg;
+    if (!relay_start(handoff->client, handoff->proxy, handoff->meta)) return 1;
+    /* Exercise providers that cancel outstanding I/O issued by an exiting thread.
+       CancelIo affects only requests issued by this thread. Both peers are idle. */
+    CancelIo((HANDLE)handoff->client);
+    CancelIo((HANDLE)handoff->proxy);
+    return 0;
+}
+
 // polls the engine until `pred` holds or ~4 s pass
 static PB_FLOW g_f[PB_FLOWS_MAX];
 static UINT32  g_n;
@@ -74,7 +90,17 @@ int main(void)
     m.mapping_id = tracked.mapping_id;
     CHECK(mark_tcp_relay_active(m.client_port, FALSE, m.mapping_id));
     port_set_decided(m.client_port, FALSE);
-    CHECK(relay_start(relayClient, relayProxy, &m));
+    RELAY_HANDOFF handoff = { relayClient, relayProxy, &m };
+    HANDLE handshake = CreateThread(NULL, 0, handshake_thread, &handoff, 0, NULL);
+    DWORD result;
+    CHECK(handshake != NULL);
+    if (!handshake) return pbtest_done("test_flows");
+    CHECK(WaitForSingleObject(handshake, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(handshake, &result) && result == 0);
+    CloseHandle(handshake);
+    DWORD timeout = 5000;
+    CHECK(setsockopt(app, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout)) == 0);
+    CHECK(setsockopt(proxy, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout)) == 0);
 
     CHECK(wait_flows(1, 0, 0));
     CHECK(is_connection_tracked(m.client_port, FALSE, FALSE)); /* ownership passed to IOCP */
