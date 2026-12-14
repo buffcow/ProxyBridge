@@ -43,6 +43,8 @@ static HANDLE   g_evt = INVALID_HANDLE_VALUE;
 static PBApi    g_api;
 static CRITICAL_SECTION g_evt_lock;               // serialises event writes from engine threads
 static volatile LONG g_evt_live = 0;              // 1 while an event pipe client is attached
+static SRWLOCK g_evt_writer_lock = SRWLOCK_INIT;
+static DWORD g_evt_writer_id = 0;                 // protected by g_evt_writer_lock
 
 static void SetState(DWORD state, DWORD exitCode)
 {
@@ -62,8 +64,35 @@ static void SendEvent(const BYTE *buf, DWORD len)
     EnterCriticalSection(&g_evt_lock);
     if (g_evt_live && g_evt != INVALID_HANDLE_VALUE)
     {
+        AcquireSRWLockExclusive(&g_evt_writer_lock);
+        g_evt_writer_id = GetCurrentThreadId();
+        ReleaseSRWLockExclusive(&g_evt_writer_lock);
         DWORD wr = 0;
-        if (!WriteFile(g_evt, buf, len, &wr, NULL)) InterlockedExchange(&g_evt_live, 0);
+        if (!WriteFile(g_evt, buf, len, &wr, NULL) || wr != len)
+            InterlockedExchange(&g_evt_live, 0);
+        AcquireSRWLockExclusive(&g_evt_writer_lock);
+        g_evt_writer_id = 0;
+        ReleaseSRWLockExclusive(&g_evt_writer_lock);
+    }
+    LeaveCriticalSection(&g_evt_lock);
+}
+
+static void StopEventWrites(void)
+{
+    InterlockedExchange(&g_evt_live, 0);
+    while (!TryEnterCriticalSection(&g_evt_lock))
+    {
+        AcquireSRWLockShared(&g_evt_writer_lock);
+        if (g_evt_writer_id)
+        {
+            // The writer cannot exit SendEvent while this lock is held, so its
+            // id cannot be reused for an unrelated thread before cancellation.
+            HANDLE writer = OpenThread(THREAD_TERMINATE, FALSE, g_evt_writer_id);
+            if (writer) { CancelSynchronousIo(writer); CloseHandle(writer); }
+        }
+        ReleaseSRWLockShared(&g_evt_writer_lock);
+        // Repeat cancellation to cover the interval before WriteFile begins.
+        Sleep(10);
     }
     LeaveCriticalSection(&g_evt_lock);
 }
@@ -85,6 +114,8 @@ static void OnConn(const char *proc, DWORD pid, const char *ip, unsigned short p
 
 // proxy test runs on its own thread so the request that started it returns immediately
 static volatile LONG g_test_busy = 0;
+// The service worker owns this handle. It joins the previous test before reuse or DLL unload.
+static HANDLE g_test_thread = NULL;
 typedef struct { UINT32 id; char host[512]; unsigned short port; } TestJob;
 
 static void TestLineCb(const char *line, void *user)
@@ -107,6 +138,16 @@ static DWORD WINAPI TestThread(LPVOID arg)
     return 0;
 }
 
+static void WaitForProxyTest(void)
+{
+    if (g_test_thread)
+    {
+        WaitForSingleObject(g_test_thread, INFINITE);
+        CloseHandle(g_test_thread);
+        g_test_thread = NULL;
+    }
+}
+
 // request dispatch. Returns FALSE if the request was malformed.
 static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
 {
@@ -127,14 +168,14 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
         UINT32 type = PbR_U32(&r); PbR_Str(&r, ip, sizeof(ip), NULL); UINT32 port = PbR_U32(&r);
         PbR_Str(&r, user, sizeof(user), &nUser); PbR_Str(&r, pass, sizeof(pass), &nPass);
         UINT32 sd = PbR_U32(&r);
-        if (!r.ok || type > 1 || port > 65535) return FALSE;
+        if (!r.ok || type > 2 || port > 65535) return FALSE;
         ret = g_api.AddProxyConfig((PBProxyType)type, ip, (unsigned short)port, nUser ? NULL : user, nPass ? NULL : pass, sd != 0);
         break; }
     case PBOP_EDIT_PROXY: {
         UINT32 id = PbR_U32(&r), type = PbR_U32(&r); PbR_Str(&r, ip, sizeof(ip), NULL); UINT32 port = PbR_U32(&r);
         PbR_Str(&r, user, sizeof(user), &nUser); PbR_Str(&r, pass, sizeof(pass), &nPass);
         UINT32 sd = PbR_U32(&r);
-        if (!r.ok || type > 1 || port > 65535) return FALSE;
+        if (!r.ok || type > 2 || port > 65535) return FALSE;
         ret = g_api.EditProxyConfig(id, (PBProxyType)type, ip, (unsigned short)port, nUser ? NULL : user, nPass ? NULL : pass, sd != 0);
         break; }
     case PBOP_DELETE_PROXY: { UINT32 id = PbR_U32(&r); if (!r.ok) return FALSE; ret = g_api.DeleteProxyConfig(id); break; }
@@ -143,12 +184,13 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
         UINT32 id = PbR_U32(&r); PbR_Str(&r, host, sizeof(host), NULL); UINT32 port = PbR_U32(&r);
         if (!r.ok || port > 65535) return FALSE;
         if (InterlockedCompareExchange(&g_test_busy, 1, 0) != 0) { ret = 0; break; }
+        WaitForProxyTest(); // g_test_busy is cleared just before the old thread returns
         TestJob *j = (TestJob *)calloc(1, sizeof(*j));
         if (!j) { InterlockedExchange(&g_test_busy, 0); ret = 0; break; }
         j->id = id; j->port = (unsigned short)port; strncpy_s(j->host, sizeof(j->host), host, _TRUNCATE);
-        HANDLE t = CreateThread(NULL, 0, TestThread, j, 0, NULL);
-        if (!t) { free(j); InterlockedExchange(&g_test_busy, 0); ret = 0; break; }
-        CloseHandle(t); ret = 1;
+        g_test_thread = CreateThread(NULL, 0, TestThread, j, 0, NULL);
+        if (!g_test_thread) { free(j); InterlockedExchange(&g_test_busy, 0); ret = 0; break; }
+        ret = 1;
         break; }
 
     case PBOP_ADD_RULE: case PBOP_EDIT_RULE: {
@@ -206,11 +248,23 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
 
 static void ClosePipes(void)
 {
-    InterlockedExchange(&g_evt_live, 0);
+    StopEventWrites();
     EnterCriticalSection(&g_evt_lock);
     if (g_evt != INVALID_HANDLE_VALUE) { DisconnectNamedPipe(g_evt); CloseHandle(g_evt); g_evt = INVALID_HANDLE_VALUE; }
     LeaveCriticalSection(&g_evt_lock);
     if (g_ctl != INVALID_HANDLE_VALUE) { DisconnectNamedPipe(g_ctl); CloseHandle(g_ctl); g_ctl = INVALID_HANDLE_VALUE; }
+}
+
+static void StopClientEngine(void)
+{
+    StopEventWrites();
+    // Stop capture promptly even if a diagnostic is still resolving a hostname.
+    // The diagnostic uses the DLL too, so join it before clearing callbacks or unloading.
+    if (g_api.Stop) g_api.Stop();
+    WaitForProxyTest();
+    if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
+    if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
+    PB_UnloadDirect(&g_api);
 }
 
 static BOOL LooksLikeSid(const wchar_t *p)
@@ -318,11 +372,7 @@ static void ServeClient(void)
     InterlockedExchange(&g_stop, 1);
     SetState(SERVICE_STOP_PENDING, 0);
     // client gone: stop capture and unload the engine (DllMain detach frees rules/configs)
-    InterlockedExchange(&g_evt_live, 0);
-    if (g_api.Stop) g_api.Stop();
-    if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
-    if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
-    PB_UnloadDirect(&g_api);
+    StopClientEngine();
 }
 
 static DWORD WINAPI WorkerMain(LPVOID arg)

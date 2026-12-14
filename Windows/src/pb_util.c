@@ -92,11 +92,7 @@ void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout)
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
 }
 
-// connect() with a bounded timeout. A blocking connect() to an unreachable host stalls
-// for the OS SYN timeout (~21s on Windows), and the UDP relay runs on a single thread -
-// so one dead/unreachable proxy config would freeze the whole relay (and delay real
-// packets) while it waits. This does a non-blocking connect + select so a dead proxy
-// fails in `timeout_ms` instead. Returns 0 on success, SOCKET_ERROR otherwise.
+// Bound the TCP connect phase separately from SOCKS5/HTTP negotiation.
 int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms)
 {
     u_long nonblock = 1;
@@ -149,7 +145,8 @@ int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int
     }
 
     u_long blocking = 0;
-    ioctlsocket(s, FIONBIO, &blocking);   // restore blocking for the handshake reads
+    if (ioctlsocket(s, FIONBIO, &blocking) == SOCKET_ERROR && result == 0)
+        return SOCKET_ERROR;
     if (result == SOCKET_ERROR && failure_error != 0)
         WSASetLastError(failure_error);
     return result;
@@ -172,15 +169,34 @@ void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout)
 #endif
 }
 
-int send_all(SOCKET sock, const char *buf, int len)
+// A zero deadline is used only for normal data transfer. During negotiation, a
+// partial send or a later hop must not restart the socket's full send timeout.
+int send_all_until(SOCKET sock, const char *buf, int len, ULONGLONG deadline)
 {
     int sent = 0;
     while (sent < len) {
+        if (deadline)
+        {
+            ULONGLONG now = GetTickCount64();
+            if (now >= deadline)
+            {
+                WSASetLastError(WSAETIMEDOUT);
+                return SOCKET_ERROR;
+            }
+            DWORD remaining = (DWORD)(deadline - now);
+            if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&remaining, sizeof(remaining)) == SOCKET_ERROR)
+                return SOCKET_ERROR;
+        }
         int n = send(sock, buf + sent, len - sent, 0);
-        if (n == SOCKET_ERROR) return SOCKET_ERROR;
+        if (n <= 0) return SOCKET_ERROR;
         sent += n;
     }
     return sent;
+}
+
+int send_all(SOCKET sock, const char *buf, int len)
+{
+    return send_all_until(sock, buf, len, 0);
 }
 
 // Read exactly n bytes, looping over partial TCP segments. SOCKS5/HTTP replies can be

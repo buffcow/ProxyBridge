@@ -1,5 +1,5 @@
 !define PRODUCT_NAME "ProxyBridge"
-!define PRODUCT_VERSION "4.3.0"
+!define PRODUCT_VERSION "4.4.0"
 !define PRODUCT_PUBLISHER "InterceptSuite"
 !define PRODUCT_WEB_SITE "https://github.com/InterceptSuite/ProxyBridge"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
@@ -8,7 +8,7 @@
 Unicode True
 
 ; Version Information
-VIProductVersion "4.3.0.0"
+VIProductVersion "4.4.0.0"
 VIAddVersionKey "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey "ProductVersion" "${PRODUCT_VERSION}"
 VIAddVersionKey "CompanyName" "${PRODUCT_PUBLISHER}"
@@ -55,6 +55,29 @@ Function LaunchAppAsUser
   Exec '"$WINDIR\explorer.exe" "$INSTDIR\ProxyBridge.exe"'
 FunctionEnd
 
+; A successful stop request can still leave the service in STOP_PENDING.
+; Check numeric SCM results so this also works on non-English Windows.
+!macro StopEngineService
+  StrCpy $2 240
+  stop_engine_retry:
+    nsExec::ExecToStack '"$SYSDIR\sc.exe" stop ProxyBridgeSvc'
+    Pop $0
+    Pop $1
+    StrCmp $0 "1060" stop_engine_done ; not installed
+    StrCmp $0 "1062" stop_engine_done ; stopped
+    StrCmp $0 "0" stop_engine_wait
+    StrCmp $0 "1061" stop_engine_wait ; cannot accept controls during a transition
+    StrCmp $0 "1072" stop_engine_wait stop_engine_failed ; marked for deletion
+  stop_engine_wait:
+    Sleep 500
+    IntOp $2 $2 - 1
+    IntCmp $2 0 stop_engine_failed stop_engine_failed stop_engine_retry
+  stop_engine_failed:
+    MessageBox MB_OK|MB_ICONSTOP "Could not stop the ProxyBridge service (SCM result $0). Close ProxyBridge and retry." /SD IDOK
+    Abort
+  stop_engine_done:
+!macroend
+
 Section "MainSection" SEC01
   ; A running ProxyBridge locks the files we need to overwrite. Detect it and ask
   ; the user before closing it, instead of killing it silently.
@@ -73,8 +96,7 @@ Section "MainSection" SEC01
 
   ; Stop the engine service first (it holds ProxyBridgeCore.dll / WinDivert64.sys open), then
   ; remove the legacy elevated logon task older versions created.
-  nsExec::ExecToLog 'sc stop ProxyBridgeSvc'
-  Sleep 1500
+  !insertmacro StopEngineService
   nsExec::ExecToLog 'schtasks /Delete /F /TN "ProxyBridge"'
 
   ; Stop and unload the WinDivert driver so WinDivert64.sys can be replaced.
@@ -114,7 +136,19 @@ Section "MainSection" SEC01
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\ProxyBridgeSvc.exe"'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\ProxyBridge.exe"'
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\ProxyBridge_CLI.exe"'
+  StrCpy $2 20
+  register_engine_retry:
   nsExec::ExecToLog 'sc create ProxyBridgeSvc binPath= "\"$INSTDIR\ProxyBridgeSvc.exe\"" start= demand DisplayName= "ProxyBridge Service"'
+  Pop $0
+  StrCmp $0 "0" register_engine_done
+  StrCmp $0 "1072" 0 register_engine_failed
+  Sleep 500
+  IntOp $2 $2 - 1
+  IntCmp $2 0 register_engine_failed register_engine_failed register_engine_retry
+  register_engine_failed:
+    MessageBox MB_OK|MB_ICONSTOP "Could not register the ProxyBridge service (SCM result $0)." /SD IDOK
+    Abort
+  register_engine_done:
   nsExec::ExecToLog 'sc description ProxyBridgeSvc "Privileged traffic-redirection engine for ProxyBridge. Lets the ProxyBridge app run without administrator rights."'
   nsExec::ExecToLog 'sc sdset ProxyBridgeSvc "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"'
   ; Local group that may drive the service; the signed-in user is added to it.
@@ -159,8 +193,7 @@ Section Uninstall
   uninst_proceed:
 
   ; Remove the engine service, and the legacy "Run at Startup" logon task older versions created.
-  nsExec::ExecToLog 'sc stop ProxyBridgeSvc'
-  Sleep 1500
+  !insertmacro StopEngineService
   nsExec::ExecToLog 'sc delete ProxyBridgeSvc'
   nsExec::ExecToLog 'net localgroup "ProxyBridge Users" /delete'
   DeleteRegKey HKLM "SOFTWARE\ProxyBridge\AllowedSids"

@@ -18,6 +18,7 @@ enum { PB_IPC_OK = 0, PB_IPC_NO_SERVICE, PB_IPC_BUSY, PB_IPC_BAD_VERSION, PB_IPC
 static HANDLE           g_ipcCtl = INVALID_HANDLE_VALUE;
 static HANDLE           g_ipcEvt = INVALID_HANDLE_VALUE;
 static HANDLE           g_ipcReader = NULL;
+static volatile LONG    g_ipcClosing = 0;
 static CRITICAL_SECTION g_ipcLock;          // one request/response at a time
 static CRITICAL_SECTION g_ipcTestLock;      // one proxy test at a time
 static BOOL             g_ipcInit = FALSE;
@@ -33,7 +34,7 @@ static DWORD WINAPI PbIpcReader(LPVOID arg)
 {
     (void)arg;
     BYTE buf[PB_MSG_MAX];
-    for (;;)
+    while (!g_ipcClosing)
     {
         DWORD n = 0;
         if (!ReadFile(g_ipcEvt, buf, sizeof(buf), &n, NULL)) break;
@@ -65,6 +66,26 @@ static DWORD WINAPI PbIpcReader(LPVOID arg)
     }
     SetEvent(g_ipcTestDone);   // service went away: release a pending proxy test
     return 0;
+}
+
+// Closing the control pipe ends the session. Let the service publish STOP_PENDING
+// immediately, and drain callbacks before the GUI frees its log stores.
+static void PB_CloseService(void)
+{
+    InterlockedExchange(&g_ipcClosing, 1);
+    EnterCriticalSection(&g_ipcLock);
+    if (g_ipcCtl != INVALID_HANDLE_VALUE) CloseHandle(g_ipcCtl);
+    g_ipcCtl = INVALID_HANDLE_VALUE;
+    LeaveCriticalSection(&g_ipcLock);
+    if (g_ipcReader)
+    {
+        do { CancelSynchronousIo(g_ipcReader); }
+        while (WaitForSingleObject(g_ipcReader, 50) == WAIT_TIMEOUT);
+        CloseHandle(g_ipcReader);
+        g_ipcReader = NULL;
+    }
+    if (g_ipcEvt != INVALID_HANDLE_VALUE) CloseHandle(g_ipcEvt);
+    g_ipcEvt = INVALID_HANDLE_VALUE;
 }
 
 // Sends one request and reads the whole response into rsp. FALSE on any failure (the pipe is dropped).
@@ -311,7 +332,13 @@ static int PB_LoadService(PBApi* api)
             return PB_IPC_BAD_VERSION;
         }
     }
+    InterlockedExchange(&g_ipcClosing, 0);
     g_ipcReader = CreateThread(NULL, 0, PbIpcReader, NULL, 0, NULL);
+    if (!g_ipcReader)
+    {
+        PB_CloseService();
+        return PB_IPC_NO_SERVICE;
+    }
 
     ZeroMemory(api, sizeof(*api));
     api->AddProxyConfig = IpcAddProxyConfig;       api->EditProxyConfig = IpcEditProxyConfig;

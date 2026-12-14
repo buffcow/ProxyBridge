@@ -221,6 +221,17 @@ Username: (optional)
 Password: (optional)
 ```
 
+#### Proxy Chains
+
+**Add Chain** in Proxy Settings sends traffic through 2 to 6 of your proxies in a row, for example `App -> Proxy A (SOCKS5) -> Proxy B (HTTP) -> destination`. Any mix of SOCKS5 and HTTP proxies works, and the same proxy may appear more than once. A chain is chosen in a rule's action like any other proxy, and it can be the default proxy.
+
+- ProxyBridge connects to the first proxy and asks it to open a connection to the second one, then speaks the second proxy's protocol inside that connection, and so on. Only the last proxy is asked to connect to the real destination. Every proxy needs to be reachable from the one before it, so a later proxy may be an address that only the earlier one can reach.
+- Each proxy keeps its own login and its own "Let proxy resolve DNS" setting. The last proxy's setting decides whether the destination is sent as a name or an address.
+- A proxy sees the traffic that the app itself does not encrypt, and the first proxy also sees the login of the later ones. The first proxy has to allow CONNECT to the next proxy's address and port.
+- Chains carry TCP only. UDP for a rule that uses a chain goes direct, like UDP for an HTTP proxy.
+- A chain holds proxies, not other chains. Deleting a proxy removes it from the chains it is in, and a chain left with fewer than 2 proxies is deleted, with its rules set to Direct. A profile that has a broken chain is refused by the command line.
+- An interception proxy such as Burp Suite should be the last proxy, not an earlier one: an earlier proxy has to pass the traffic through untouched.
+
 ### Proxy Rules
 
 Access proxy rules from **Menu Bar → Proxy → Proxy Rules**.
@@ -231,19 +242,19 @@ Access proxy rules from **Menu Bar → Proxy → Proxy Rules**.
   <em>Proxy Rules Window</em>
 </p>
 
-Rules determine how network traffic is handled. Multiple rules can be created, and they are evaluated in order until a match is found.
+Rules determine how network traffic is handled. Multiple rules can be created, and they are evaluated in order until a match is found. Use the up and down arrows on a rule's row to change its place in the list.
 
 #### Rule Components
 
 | Component | Description | Supports TCP | Supports UDP |
 |-----------|-------------|--------------|--------------|
 | Package Name | Application bundle identifier | Yes | Yes |
-| IP/Hostname | Destination IP address or domain | Yes | No* |
-| Port | Destination port number | Yes | No* |
+| IP/Hostname | Destination IP address or domain | Yes | Yes* |
+| Port | Destination port number | Yes | Yes* |
 | Protocol | TCP, UDP, or Both | Yes | Yes |
 | Action | PROXY, DIRECT, or BLOCK | Yes | Yes |
 
-**Note:** UDP rules only match on package name due to Apple API limitations. IP and port-based filtering is not available for UDP traffic.
+**Note:** For UDP, IP, hostname and port rules match the destination the flow started with: the peer of a connected socket (QUIC and most UDP clients), or the destination of the first datagram of a socket that uses `sendto`. The decision is made once per flow, so a socket that later sends to other destinations keeps it. If macOS gives no destination, the rule is matched on the package name alone.
 
 #### Actions
 
@@ -254,6 +265,8 @@ Rules determine how network traffic is handled. Multiple rules can be created, a
 #### Rule Management
 
 - **Add Rule** - Create a new rule with specified criteria
+- **Choose App...** - In the rule editor, pick one or more `.app` bundles. The rule gets each app's bundle identifier and the path of the bundle (`/Applications/Example.app/*`), so the helper programs inside it, such as Electron helpers, are covered too. The picker only sees the apps you choose, because the app is sandboxed
+- **Paste a proxy URL** - In the proxy editor, paste `socks5://user:pass@host:1080`, `http://host:8080` or `host:port` to fill in the type, host, port and login. `https` and `socks4` addresses are refused, because the app speaks plain HTTP CONNECT and SOCKS5 only
 - **Enable/Disable** - Toggle rules on/off without deleting them
 - **Delete** - Remove rules permanently
 - **List All** - View all configured rules and their status
@@ -348,7 +361,9 @@ Connection logs are available in the main window, showing:
 - Application package name
 - Destination IP/hostname
 - Destination port
-- Action taken (PROXY/DIRECT/BLOCK)
+- Action taken (PROXY/DIRECT/BLOCK), and `Direct (no rule)` when no rule matched
+
+**Proxy > Log Filters...** sets Include and Exclude filters (process, destination, port, protocol, action, with `*` and `?` wildcards) that decide which connections are logged at all, so noise does not push the lines you care about out of the log. For example, one Exclude filter with the action `Direct (no rule)` hides the traffic none of your rules matched. **Proxy > Auto Clear Logs** (on by default) keeps the last 500 connections; off, up to 4000 are kept. Both are saved in the profile.
 
 ### Menu Bar Controls
 
@@ -400,10 +415,10 @@ It runs in the foreground until you press **Ctrl+C**, which clears the rules and
    - Use `com.example.app` format instead of executable names
 
 2. **UDP Traffic Limitations**
-   - UDP rules can only match on package name
-   - Destination IP and port are not available for UDP traffic when not handled by the extension
-   - This is an Apple API limitation in the Network Extension framework
-   - UDP traffic that doesn't match a rule is passed to the OS directly and logged with "unknown" IP/port
+   - macOS tells the extension the destination a UDP flow started with: the peer of a connected socket (as QUIC does), or the first datagram's destination of a socket that uses `sendto`. Rules then match on package name, IP, hostname and port
+   - The decision is made once, when the flow starts. A socket that later sends to other destinations keeps it. If macOS gives no destination, the rule matches on the package name alone
+   - Apple gives the destination through `handleNewUDPFlow(_:initialRemoteFlowEndpoint:)` (macOS 15 and later)
+   - UDP traffic that doesn't match a rule is passed to the OS directly and logged with the destination, or "unknown" when there is none
 
 3. **System Traffic**
    - Some system processes may bypass the extension
@@ -412,16 +427,16 @@ It runs in the foreground until you press **Ctrl+C**, which clears the rules and
 ### Protocol Support
 
 - **TCP** - Full support with all rule matching criteria
-- **UDP** - Limited to package name matching only
+- **UDP** - Package name, plus IP, hostname and port of the destination the flow started with (decided once per flow)
 - **SOCKS5 UDP** - Supported when rules match and proxy through SOCKS5
 
 ## Building from Source
 
 ### Requirements
 
-- macOS 13.0 or later
-- Xcode 14.0 or later
-- Swift 5.7 or later
+- macOS 15.0 or later
+- Xcode 16.0 or later
+- Swift 6.0 or later
 - Valid Apple Developer account for code signing
 
 ### Build Steps

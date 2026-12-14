@@ -3,7 +3,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="4.1.3"
+VERSION="4.3.0"
 
 # the pkg name/version here and the version shown in the app (About page, bundle)
 # come from different places, make a mismatch fail the build instead of shipping it
@@ -79,6 +79,10 @@ cat > build/distribution.xml << 'EOF'
     <!-- without hostArchitectures the Installer on Apple silicon assumes an Intel-only package and offers to
          install Rosetta. the app and the extension are universal (verified above), so say so -->
     <options customize="never" require-scripts="false" hostArchitectures="x86_64,arm64"/>
+    <!-- the extension needs the macOS 15 UDP flow API, so refuse older systems -->
+    <allowed-os-versions>
+        <os-version min="15.0"/>
+    </allowed-os-versions>
     <choices-outline>
         <line choice="default">
             <line choice="com.interceptsuite.ProxyBridge"/>
@@ -88,7 +92,7 @@ cat > build/distribution.xml << 'EOF'
     <choice id="com.interceptsuite.ProxyBridge" visible="false">
         <pkg-ref id="com.interceptsuite.ProxyBridge"/>
     </choice>
-    <pkg-ref id="com.interceptsuite.ProxyBridge" version="4.1.3" onConclusion="none">temp.pkg</pkg-ref>
+    <pkg-ref id="com.interceptsuite.ProxyBridge" version="4.3.0" onConclusion="none">temp.pkg</pkg-ref>
 </installer-gui-script>
 EOF
 

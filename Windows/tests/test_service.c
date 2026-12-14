@@ -64,9 +64,69 @@ static DWORD WINAPI TestWaitPipe(LPVOID arg)
     return 0;
 }
 
+static HANDLE g_test_entered, g_test_release;
+static int SBlockingTest(UINT32 id, const char *host, unsigned short port, PBTestLogCallback cb, void *user)
+{
+    (void)id; (void)host; (void)port; (void)cb; (void)user;
+    SetEvent(g_test_entered);
+    WaitForSingleObject(g_test_release, INFINITE);
+    return 0;
+}
+static DWORD WINAPI TestStopClientEngine(LPVOID arg)
+{
+    (void)arg;
+    StopClientEngine();
+    return 0;
+}
+
+static volatile LONG g_event_writes;
+static DWORD WINAPI TestFloodEvents(LPVOID arg)
+{
+    (void)arg;
+    BYTE payload[4096] = {0};
+    while (InterlockedCompareExchange(&g_evt_live, 0, 0))
+    {
+        SendEvent(payload, sizeof(payload));
+        InterlockedIncrement(&g_event_writes);
+    }
+    return 0;
+}
+static HANDLE StartBlockedEventWriter(HANDLE *client)
+{
+    wchar_t name[100]; _snwprintf_s(name, 100, _TRUNCATE, L"\\\\.\\pipe\\pbtest_evt_%lu", GetCurrentProcessId());
+    *client = INVALID_HANDLE_VALUE;
+    HANDLE pipe = CreateNamedPipeW(name, PIPE_ACCESS_OUTBOUND,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+    CHECK(pipe != INVALID_HANDLE_VALUE);
+    if (pipe == INVALID_HANDLE_VALUE) return NULL;
+    *client = CreateFileW(name, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(*client != INVALID_HANDLE_VALUE);
+    if (*client == INVALID_HANDLE_VALUE) { CloseHandle(pipe); return NULL; }
+    BOOL connected = ConnectNamedPipe(pipe, NULL);
+    CHECK(connected || GetLastError() == ERROR_PIPE_CONNECTED);
+    g_evt = pipe;
+    InterlockedExchange(&g_evt_live, 1);
+    InterlockedExchange(&g_event_writes, 0);
+    HANDLE writer = CreateThread(NULL, 0, TestFloodEvents, NULL, 0, NULL);
+    CHECK(writer != NULL);
+    if (!writer) return NULL;
+
+    LONG previous = 0; int unchanged = 0;
+    for (int i = 0; i < 200 && unchanged < 10; i++)
+    {
+        Sleep(10);
+        LONG current = InterlockedCompareExchange(&g_event_writes, 0, 0);
+        unchanged = current > 0 && current == previous ? unchanged + 1 : 0;
+        previous = current;
+    }
+    CHECK(unchanged == 10 && g_evt_live && WaitForSingleObject(writer, 0) == WAIT_TIMEOUT);
+    return writer;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    InitializeCriticalSection(&g_evt_lock);
     g_api.AddProxyConfig = SAddProxy; g_api.EditProxyConfig = SEditProxy; g_api.DeleteProxyConfig = SDelProxy;
     g_api.AddRule = SAddRule; g_api.EditRule = SEditRule; g_api.EnableRule = SEnable; g_api.DisableRule = SDisable; g_api.DeleteRule = SDelete;
     g_api.MoveRuleToPosition = SMove; g_api.GetRulePosition = SGetPos;
@@ -80,7 +140,9 @@ int main(void)
     CHECK(run(&ret) && ret == 41 && P.type == 1 && !strcmp(P.ip, "127.0.0.1") && P.port == 1080 && !strcmp(P.user, "alice") && !strcmp(P.pass, "pw") && P.sd);
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 0); PbW_Str(&W, "10.0.0.1"); PbW_U32(&W, 8080); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0);
     CHECK(run(&ret) && P.type == 0 && P.userNull && P.passNull && !P.sd);                       /* NULL strings reach the engine as NULL */
-    begin(PBOP_ADD_PROXY); PbW_U32(&W, 2); PbW_Str(&W, "x"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* unknown type */
+    begin(PBOP_ADD_PROXY); PbW_U32(&W, 2); PbW_Str(&W, "11,12"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0);
+    CHECK(run(&ret) && P.type == 2 && !strcmp(P.ip, "11,12"));                                  /* a proxy chain: the hop ids reach the engine as the address */
+    begin(PBOP_ADD_PROXY); PbW_U32(&W, 3); PbW_Str(&W, "x"); PbW_U32(&W, 1); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* unknown type (0 HTTP, 1 SOCKS5, 2 chain are known) */
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 1); PbW_Str(&W, "x"); PbW_U32(&W, 70000); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 0); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }   /* port > 65535 */
     begin(PBOP_ADD_PROXY); PbW_U32(&W, 1); { int c = P.calls; CHECK(!run(&ret) && P.calls == c); }                                       /* truncated */
     begin(PBOP_EDIT_PROXY); PbW_U32(&W, 9); PbW_U32(&W, 1); PbW_Str(&W, "h"); PbW_U32(&W, 5); PbW_Str(&W, NULL); PbW_Str(&W, NULL); PbW_U32(&W, 1);
@@ -236,5 +298,59 @@ int main(void)
     CHECK(g_status.dwCurrentState == SERVICE_STOP_PENDING && g_status.dwControlsAccepted == 0);
     CHECK(g_status.dwWaitHint >= 120000 && g_status.dwCheckPoint != 0);
 
+    /* A blocked event writer must not prevent shutdown from joining a proxy test before DLL unload. */
+    g_test_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_test_release = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(g_test_entered && g_test_release);
+    if (g_test_entered && g_test_release)
+    {
+        g_api.TestProxyConfigEx = SBlockingTest;
+        begin(PBOP_TEST_PROXY_START); PbW_U32(&W, 1); PbW_Str(&W, "example.test"); PbW_U32(&W, 80);
+        CHECK(run(&ret) && ret == 1);
+        CHECK(WaitForSingleObject(g_test_entered, 3000) == WAIT_OBJECT_0);
+        begin(PBOP_TEST_PROXY_START); PbW_U32(&W, 1); PbW_Str(&W, "example.test"); PbW_U32(&W, 80);
+        CHECK(run(&ret) && ret == 0);  /* a second test is rejected while the first is active */
+        SetEvent(g_test_release);
+        CHECK(g_test_thread && WaitForSingleObject(g_test_thread, 3000) == WAIT_OBJECT_0);
+        ResetEvent(g_test_entered);
+        ResetEvent(g_test_release);
+        begin(PBOP_TEST_PROXY_START); PbW_U32(&W, 2); PbW_Str(&W, "example.test"); PbW_U32(&W, 80);
+        CHECK(run(&ret) && ret == 1);  /* a completed test's thread handle is joined before reuse */
+        CHECK(WaitForSingleObject(g_test_entered, 3000) == WAIT_OBJECT_0);
+        HANDLE client, writer = StartBlockedEventWriter(&client);
+        int old_stopped = g_stopped;
+        HANDLE cleanup = CreateThread(NULL, 0, TestStopClientEngine, NULL, 0, NULL);
+        CHECK(cleanup != NULL);
+        if (cleanup)
+        {
+            if (writer)
+            {
+                DWORD done = WaitForSingleObject(writer, 3000);
+                CHECK(done == WAIT_OBJECT_0);
+                if (done != WAIT_OBJECT_0 && client != INVALID_HANDLE_VALUE)
+                    { CloseHandle(client); client = INVALID_HANDLE_VALUE; }
+            }
+            CHECK(WaitForSingleObject(cleanup, 100) == WAIT_TIMEOUT);
+            CHECK(g_api.TestProxyConfigEx == SBlockingTest);  /* the DLL is still loaded */
+        }
+        else if (client != INVALID_HANDLE_VALUE)
+            { CloseHandle(client); client = INVALID_HANDLE_VALUE; }
+        SetEvent(g_test_release);
+        if (cleanup)
+        {
+            CHECK(WaitForSingleObject(cleanup, 5000) == WAIT_OBJECT_0);
+            WaitForSingleObject(cleanup, INFINITE);
+            CloseHandle(cleanup);
+            CHECK(g_stopped == old_stopped + 1 && g_test_thread == NULL);
+        }
+        else WaitForProxyTest();
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        if (writer) { WaitForSingleObject(writer, INFINITE); CloseHandle(writer); }
+        ClosePipes();
+    }
+    if (g_test_entered) CloseHandle(g_test_entered);
+    if (g_test_release) CloseHandle(g_test_release);
+
+    DeleteCriticalSection(&g_evt_lock);
     return pbtest_done("test_service");
 }

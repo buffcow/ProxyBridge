@@ -8,11 +8,6 @@ int g_proxy_config_count = 0;
 UINT32 g_next_config_id = 1;
 
 CONNECTION_INFO *connection_hash_table[CONNECTION_HASH_SIZE] = {NULL};
-// Reverse index keyed by original destination, so inbound UDP relay replies map back to
-// the client in O(1) instead of scanning the whole table per datagram (games/downloads
-// generate a high inbound packet rate against a large connection table). Both tables are
-// guarded by `lock`; every add/update/remove/cleanup keeps them consistent.
-CONNECTION_INFO *connection_rev_table[CONNECTION_HASH_SIZE] = {NULL};
 UINT32 g_next_mapping_id = 1; // guarded by `lock`
 LOGGED_CONNECTION *logged_connections = NULL;
 int g_logged_count = 0;  // running length of logged_connections (guarded by `lock`)
@@ -76,6 +71,17 @@ UINT16 g_local_relay_port = LOCAL_PROXY_PORT;
 LogCallback g_log_callback = NULL;
 ConnectionCallback g_connection_callback = NULL;
 
+// The destination shown in the Connections log: "name (ip)" when the DNS snoop cache knows the name
+// (issue #247), else just the IP. ip6 is NULL for IPv4 (ip4 is in network order, as the cache keys it).
+static const char *log_destination(char *out, size_t cch, const char *ip_text, const UINT8 *ip6, UINT32 ip4)
+{
+    char dom[256]; dom[0] = '\0';
+    BOOL have = ip6 ? dns_cache_lookup_v6(ip6, dom, sizeof(dom)) : dns_cache_lookup(ip4, dom, sizeof(dom));
+    if (!have || dom[0] == '\0') return ip_text;
+    snprintf(out, cch, "%s (%s)", dom, ip_text);
+    return out;
+}
+
 char  *g_pidtbl_buf = NULL;
 DWORD  g_pidtbl_cap = 0;
 
@@ -102,24 +108,6 @@ static BOOL is_proxy_server_endpoint(UINT32 dst_ip, UINT16 dst_port)
     {
         const PROXY_CONFIG *c = &g_proxy_configs[i];
         if (c->config_id != 0 && c->port == dst_port && c->resolved_ip == dst_ip)
-            return TRUE;
-    }
-    return FALSE;
-}
-
-// UDP counterpart: the datagrams between the relay and the proxy's UDP relay (SOCKS5 UDP
-// ASSOCIATE) in either direction. The relay's send socket draws its local port from the same
-// pool as the apps, so without this a port collision with a tracked app flow redirects the
-// relay's own packets back into the relay and breaks all proxied UDP until restart.
-static BOOL is_proxy_udp_endpoint(UINT32 ip, UINT16 port_host)
-{
-    int n = g_proxy_config_count;
-    if (n > MAX_PROXY_CONFIGS) n = MAX_PROXY_CONFIGS;
-    for (int i = 0; i < n; i++)
-    {
-        const PROXY_CONFIG *c = &g_proxy_configs[i];
-        if (c->config_id != 0 && c->udp_connected &&
-            c->udp_relay_addr.sin_addr.s_addr == ip && ntohs(c->udp_relay_addr.sin_port) == port_host)
             return TRUE;
     }
     return FALSE;
@@ -208,16 +196,10 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     UINT16 sp = ntohs(udp_header->SrcPort);
                     UINT16 dp = ntohs(udp_header->DstPort);
 
-                    // relay response: restore orig src port/addr
+                    // relay -> app: the header the relay kept names the real sender
                     if (sp == LOCAL_UDP_RELAY_PORT)
                     {
-                        UINT16 client_sp = ntohs(udp_header->DstPort);
-                        UINT8  orig_dst6[16]; UINT16 orig_dp = 0; UINT32 dummy = 0;
-                        if (get_connection_full_v6(client_sp, TRUE, orig_dst6, &orig_dp, &dummy))
-                        {
-                            memcpy(ipv6_header->SrcAddr, orig_dst6, 16);
-                            udp_header->SrcPort = htons(orig_dp);
-                        }
+                        if (!udp_hdr_strip(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         // ::1 loopback: keep OUTBOUND so the loopback adapter echo
                         // delivers reliably (same reasoning as IPv4 path below).
                         // Non-loopback: inject INBOUND.
@@ -229,6 +211,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
 
                     if (udp_flow_validate(sp, TRUE, 0, (const UINT8*)ipv6_header->DstAddr, dp))
                     {
+                        if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
                         static const UINT8 _lb6u2[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
                         BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6u2,16)==0&&memcmp(ipv6_header->DstAddr,_lb6u2,16)==0);
@@ -301,7 +284,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                                 if (action6u==RULE_ACTION_PROXY){PROXY_CONFIG*pc=find_proxy_config(pcid6u);if(pc)snprintf(pinfo,sizeof(pinfo),"Proxy %s://%s:%d (UDP)",pc->type==PROXY_TYPE_HTTP?"HTTP":"SOCKS5",pc->host,pc->port);else snprintf(pinfo,sizeof(pinfo),"Proxy (UDP)");}
                                 else if(action6u==RULE_ACTION_DIRECT) snprintf(pinfo,sizeof(pinfo),"Direct (UDP)");
                                 else snprintf(pinfo,sizeof(pinfo),"Blocked (UDP)");
-                                g_connection_callback(extract_filename(pname),pid6u,dstr,dp,pinfo);
+                                char dl[320]; g_connection_callback(extract_filename(pname),pid6u,log_destination(dl,sizeof(dl),dstr,(const UINT8*)ipv6_header->DstAddr,0),dp,pinfo);
                                 if(g_traffic_logging_enabled) add_logged_connection(pid6u,v6key,dp,action6u);
                             }
                         }
@@ -318,7 +301,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             continue;
                         }
                         add_connection_v6(sp, TRUE, (const UINT8*)ipv6_header->SrcAddr, (const UINT8*)ipv6_header->DstAddr, dp, pcid6u, pid6u, g_tl_rule_id);
-
+                        if (!udp_hdr_insert(packet, &packet_len, NULL, ipv6_header, udp_header)) continue;
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
                         static const UINT8 _lb6up[16]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
                         BOOL both_lb=(memcmp(ipv6_header->SrcAddr,_lb6up,16)==0&&memcmp(ipv6_header->DstAddr,_lb6up,16)==0);
@@ -463,11 +446,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 RuleAction action6;
                 DWORD pid6 = 0;
                 UINT32 proxy_config_id6 = 0;
-                ULONGLONG decision_started6 = GetTickCount64();
                 action6 = check_process_rule_v6((const UINT8*)ipv6_header->SrcAddr, sp, (const UINT8*)ipv6_header->DstAddr, dp, FALSE, &pid6, &proxy_config_id6);
-                ULONGLONG decision_ms6 = GetTickCount64() - decision_started6;
-                if (decision_ms6 >= SLOW_PACKET_DECISION_MS)
-                    log_message("[PACKET TIMING] IPv6 TCP rule lookup port=%u took %llums", sp, decision_ms6);
 
                 // ::1 IPv6 loopback - same per-rule "localhost via proxy" flag as IPv4 127.
                 if (action6 == RULE_ACTION_PROXY && !g_tl_rule_localhost)
@@ -503,9 +482,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             {
                                 PROXY_CONFIG *pcfg = find_proxy_config(proxy_config_id6);
                                 if (pcfg != NULL)
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy %s://%s:%d",
-                                        pcfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-                                        pcfg->host, pcfg->port);
+                                    { char d[112]; proxy_describe(pcfg, d, sizeof(d)); snprintf(proxy_info, sizeof(proxy_info), "Proxy %s", d); }
                                 else
                                     snprintf(proxy_info, sizeof(proxy_info), "Proxy");
                             }
@@ -515,7 +492,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                                 snprintf(proxy_info, sizeof(proxy_info), "Blocked");
 
                             const char *display_name = extract_filename(process_name);
-                            g_connection_callback(display_name, pid6, dest_ip_str, dp, proxy_info);
+                            char dl[320];
+                            g_connection_callback(display_name, pid6, log_destination(dl, sizeof(dl), dest_ip_str, d6, 0), dp, proxy_info);
 
                             if (g_traffic_logging_enabled)
                                 add_logged_connection(pid6, v6key, dp, action6);
@@ -576,16 +554,9 @@ DWORD WINAPI packet_processor(LPVOID arg)
             {
                 if (udp_header->SrcPort == htons(LOCAL_UDP_RELAY_PORT))
                 {
-                    UINT16 dst_port = ntohs(udp_header->DstPort);
-                    UINT32 orig_dest_ip;
-                    UINT16 orig_dest_port;
-
-                    if (get_connection(dst_port, TRUE, &orig_dest_ip, &orig_dest_port))
+                    // relay -> app: the header the relay kept names the real sender
+                    if (udp_hdr_strip(packet, &packet_len, ip_header, NULL, udp_header))
                     {
-                        // Restore both source IP and port to original destination
-                        ip_header->SrcAddr = orig_dest_ip;
-                        udp_header->SrcPort = htons(orig_dest_port);
-
                         // loopback need outbound injection inbound dont work on windows loopback
                         // bcz fast path skip the recive layer we inject into
                         // outbound makes loopback echo it back as inbound which actualy reach socket
@@ -596,25 +567,18 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             addr.Outbound = FALSE;
                         // else: stay OUTBOUND - loopback echo delivers the packet
                     }
-                    else
-                    {
-                        /* Connection entry gone expired or not added
-                         * relay port 34011 as source would be rejected by any connected
-                         * socket expecting the real server port.  Drop instead. */
-                        log_message("[UDP RELAY] No tracked connection for relay response to port %d dropping", dst_port);
-                        continue;
-                    }
+                    else continue;   // not a relay datagram: a source port 34011 would be refused by the app anyway
                 }
-                else if (is_proxy_udp_endpoint(ip_header->DstAddr, ntohs(udp_header->DstPort)) ||
-                         is_proxy_udp_endpoint(ip_header->SrcAddr, ntohs(udp_header->SrcPort)))
+                else if (udp_own_port(ntohs(udp_header->SrcPort)) ||
+                         (addr.Loopback && udp_own_port(ntohs(udp_header->DstPort))))
                 {
-                    // relay <-> proxy UDP relay traffic: never redirect or evaluate
+                    // the relay's own datagrams to and from the proxy: never redirect or evaluate
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
                 }
                 else if (udp_flow_validate(ntohs(udp_header->SrcPort), FALSE, ip_header->DstAddr, NULL, ntohs(udp_header->DstPort)))
                 {
-                    UINT16 src_port = ntohs(udp_header->SrcPort);
+                    if (!udp_hdr_insert(packet, &packet_len, ip_header, NULL, udp_header)) continue;
                     udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
 
                     BYTE src_first_octet = (ntohl(ip_header->SrcAddr) >> 24) & 0xFF;
@@ -709,7 +673,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                                 }
 
                                 const char* display_name = extract_filename(process_name);
-                                g_connection_callback(display_name, pid, dest_ip_str, dest_port, proxy_info);
+                                char dl[320];
+                                g_connection_callback(display_name, pid, log_destination(dl, sizeof(dl), dest_ip_str, NULL, dest_ip), dest_port, proxy_info);
 
                                 if (g_traffic_logging_enabled)
                                 {
@@ -727,6 +692,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (action == RULE_ACTION_PROXY)
                     {
                         add_connection(src_port, TRUE, src_ip, dest_ip, dest_port, proxy_config_id, pid, g_tl_rule_id);
+                        if (!udp_hdr_insert(packet, &packet_len, ip_header, NULL, udp_header)) continue;
 
                         // redirect to UDP relay server at 127.0.0.1:34011
                         udp_header->DstPort = htons(LOCAL_UDP_RELAY_PORT);
@@ -918,11 +884,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 DWORD pid = 0;
                 UINT32 proxy_config_id = 0;
 
-                ULONGLONG decision_started = GetTickCount64();
                 action = check_process_rule(src_ip, src_port, orig_dest_ip, orig_dest_port, FALSE, &pid, &proxy_config_id);
-                ULONGLONG decision_ms = GetTickCount64() - decision_started;
-                if (decision_ms >= SLOW_PACKET_DECISION_MS)
-                    log_message("[PACKET TIMING] IPv4 TCP rule lookup port=%u took %llums", src_port, decision_ms);
 
                 BYTE orig_dest_first_octet = (orig_dest_ip >> 0) & 0xFF;
                 if (action == RULE_ACTION_PROXY && !g_tl_rule_localhost && orig_dest_first_octet == 127)
@@ -950,9 +912,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             {
                                 PROXY_CONFIG *pcfg = find_proxy_config(proxy_config_id);
                                 if (pcfg != NULL)
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy %s://%s:%d",
-                                        pcfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-                                        pcfg->host, pcfg->port);
+                                    { char d[112]; proxy_describe(pcfg, d, sizeof(d)); snprintf(proxy_info, sizeof(proxy_info), "Proxy %s", d); }
                                 else
                                     snprintf(proxy_info, sizeof(proxy_info), "Proxy");
                             }
@@ -966,7 +926,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                             }
 
                             const char* display_name = extract_filename(process_name);
-                            g_connection_callback(display_name, pid, dest_ip_str, orig_dest_port, proxy_info);
+                            char dl[320];
+                            g_connection_callback(display_name, pid, log_destination(dl, sizeof(dl), dest_ip_str, NULL, orig_dest_ip), orig_dest_port, proxy_info);
 
                             if (g_traffic_logging_enabled)
                             {
@@ -1250,7 +1211,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
     if (proxy_thread == NULL)
     {
-        running = FALSE;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1258,10 +1219,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     cleanup_thread = CreateThread(NULL, 1, cleanup_worker, NULL, 0, NULL);
     if (cleanup_thread == NULL)
     {
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1270,13 +1228,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         udp_relay_thread = CreateThread(NULL, 1, udp_relay_server, NULL, 0, NULL);
         if (udp_relay_thread == NULL)
         {
-            running = FALSE;
-            WaitForSingleObject(cleanup_thread, INFINITE);
-            CloseHandle(cleanup_thread);
-            cleanup_thread = NULL;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            ProxyBridge_Stop();
             return FALSE;
         }
     }
@@ -1331,10 +1283,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
                 log_message("Failed to open WinDivert (%lu): Ensure ProxyBridge is installed correctly and running as Administrator.", wd_err);
                 break;
         }
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        // The UDP association worker and IOCP pool may already be running.
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1361,21 +1311,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
         if (packet_thread[i] == NULL)
         {
-            running = FALSE;
-            for (int j = 0; j < i; j++)
-            {
-                if (packet_thread[j] != NULL)
-                {
-                    WaitForSingleObject(packet_thread[j], 5000);
-                    CloseHandle(packet_thread[j]);
-                    packet_thread[j] = NULL;
-                }
-            }
-            WinDivertClose(windivert_handle);
-            windivert_handle = INVALID_HANDLE_VALUE;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            ProxyBridge_Stop();
             return FALSE;
         }
     }
@@ -1387,10 +1323,8 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     for (int i = 0; i < g_proxy_config_count; i++)
     {
         PROXY_CONFIG *cfg = &g_proxy_configs[i];
-        log_message("Proxy config ID %u: %s %s:%u",
-            cfg->config_id,
-            cfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-            cfg->host, cfg->port);
+        char d[300]; proxy_describe(cfg, d, sizeof(d));
+        log_message("Proxy config ID %u: %s", cfg->config_id, d);
     }
     if (g_proxy_config_count == 0)
         log_message("Warning: No proxy configs configured");
@@ -1440,7 +1374,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
 
     if (proxy_thread != NULL)
     {
-        WaitForSingleObject(proxy_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
+        WaitForSingleObject(proxy_thread, INFINITE);  // no more handlers may start after this
         CloseHandle(proxy_thread);
         proxy_thread = NULL;
     }
@@ -1454,18 +1388,16 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
 
     if (udp_relay_thread != NULL)
     {
-        WaitForSingleObject(udp_relay_thread, 8000);  // generous: a thread outliving Stop would run code from an unloaded DLL
+        WaitForSingleObject(udp_relay_thread, INFINITE);  // includes the UDP association worker
         CloseHandle(udp_relay_thread);
         udp_relay_thread = NULL;
     }
 
-    // Handshake threads (connect to the proxy + SOCKS/HTTP negotiation) can still be mid-flight.
-    for (int i = 0; i < TCP_HANDLER_STOP_TIMEOUT_MS / 50 && g_handler_threads > 0; i++) Sleep(50);
-    if (g_handler_threads > 0) log_message("Stop: %ld connection thread(s) still running", (long)g_handler_threads);
+    relay_stop_handlers();
 
     if (g_fw_thread != NULL)
     {
-        WaitForSingleObject(g_fw_thread, 20000);   // netsh calls are bounded (8 s + 15 s)
+        WaitForSingleObject(g_fw_thread, INFINITE);   // netsh calls are bounded (8 s + 15 s)
         CloseHandle(g_fw_thread);
         g_fw_thread = NULL;
     }
@@ -1484,9 +1416,6 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
             free(to_free);
         }
     }
-    // Entries were freed via the forward table above; just drop the reverse index's
-    // dangling bucket pointers so a later Start doesn't walk freed memory.
-    memset(connection_rev_table, 0, sizeof(connection_rev_table));
     ReleaseSRWLockExclusive(&lock);
 
     // Clear logged connections list
@@ -1524,16 +1453,12 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
             break;
         }
         case DLL_PROCESS_DETACH:
-            WSACleanup();
+            // Process termination has already stopped other threads. Their locks
+            // and handler counts cannot be drained under the loader lock.
+            if (lpReserved != NULL) break;
             if (running)
                 ProxyBridge_Stop();
-            // Close all proxy config UDP sockets
-            for (int i = 0; i < g_proxy_config_count; i++)
-            {
-                PROXY_CONFIG *cfg = &g_proxy_configs[i];
-                if (cfg->udp_tcp_ctrl != INVALID_SOCKET)  { closesocket(cfg->udp_tcp_ctrl);  cfg->udp_tcp_ctrl  = INVALID_SOCKET; }
-                if (cfg->udp_send_sock != INVALID_SOCKET) { closesocket(cfg->udp_send_sock); cfg->udp_send_sock = INVALID_SOCKET; }
-            }
+            WSACleanup();
             AcquireSRWLockExclusive(&g_rules_lock);
             while (rules_list != NULL)
             {

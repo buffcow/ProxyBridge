@@ -165,9 +165,17 @@ int main(void)
     remove_connection(m2.client_port, FALSE, TRUE);
     closesocket(px2);
 
-    relay_pool_stop();
-    CHECK(relay_flows_snapshot(g_f, PB_FLOWS_MAX) == 0);
+    // Stop while a new handoff may still have RS_START packets queued.
+    SOCKET app3, rc3, rp3, px3;
+    BOOL first = make_pair(&app3, &rc3);
+    BOOL second = make_pair(&rp3, &px3);
+    BOOL started = first && second && relay_start(rc3, rp3, NULL);
+    CHECK(started);
     running = FALSE;
+    relay_pool_stop();
+    CHECK(g_active_relays == 0 && relay_flows_snapshot(g_f, PB_FLOWS_MAX) == 0);
+    if (first) { closesocket(app3); if (!started) closesocket(rc3); }
+    if (second) { closesocket(px3); if (!started) closesocket(rp3); }
     WSACleanup();
     return pbtest_done("test_flows");
 }

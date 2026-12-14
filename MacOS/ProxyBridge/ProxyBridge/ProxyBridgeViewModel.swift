@@ -15,6 +15,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     // the proxy rules set to "Default" use (issue #274). per profile. nil, or an id that no longer exists,
     // means the first proxy. see DefaultProxy
     @Published private(set) var defaultProxyId: String?
+    // connection log filters and whether the log keeps only its last 500 entries (#315). per profile
+    @Published private(set) var logFilters: [LogFilter] = []
+    @Published private(set) var isLogAutoClear = true
     // set once the extension is installed, the DNS entry is only touched after that
     private var extensionReady = false
     // the tunnel start is watched: macOS can stop it again at once without saying why (#282)
@@ -32,6 +35,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     private let maxLogEntries = 500
     // trim back to this when the cap is hit, so we don't shift on every entry
     private let trimToEntries = 400
+    // with auto clear off the connection log still stops growing here, like the windows app
+    private let maxKeptConnections = 4000
     private let logPollingInterval = 1.0
     private let extensionIdentifier = "com.interceptsuite.ProxyBridge.extension"
     private let timestampFormatter: DateFormatter = {
@@ -53,14 +58,19 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         // same as the windows app: true = the proxy gets the host name the app resolved
         // (socks5h / CONNECT host:port), false = it gets the ip. per proxy, on by default
         var sendDomain: Bool
+        // ids of the proxies a chain goes through, in order. nil for an ordinary proxy (see ProxyChain)
+        var chain: [String]?
+
+        var isChain: Bool { type.lowercased() == ProxyChain.type }
 
         // name is optional, show type and host:port either way
         var displayName: String {
-            let server = "\(type.uppercased()) \(host):\(port)"
+            let server = isChain ? "CHAIN of \(chain?.count ?? 0)" : "\(type.uppercased()) \(host):\(port)"
             return name.isEmpty ? server : "\(name) = \(server)"
         }
 
-        init(id: String = UUID().uuidString, name: String = "", type: String, host: String, port: Int, username: String?, password: String?, sendDomain: Bool = true) {
+        init(id: String = UUID().uuidString, name: String = "", type: String, host: String, port: Int, username: String?, password: String?, sendDomain: Bool = true, chain: [String]? = nil) {
+            self.chain = chain
             self.sendDomain = sendDomain
             self.id = id
             self.name = name
@@ -82,6 +92,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             self.password = try c.decodeIfPresent(String.self, forKey: .password)
             // proxies saved before this option existed behave like the windows default
             self.sendDomain = try c.decodeIfPresent(Bool.self, forKey: .sendDomain) ?? true
+            self.chain = try c.decodeIfPresent([String].self, forKey: .chain)
         }
     }
     
@@ -114,6 +125,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         loadTrafficLoggingSetting()
         loadDNSSetting()
         loadDefaultProxySetting()
+        loadLogFilterSettings()
         loadProfiles()
         loadProxyConfig()
         NotificationCenter.default.addObserver(
@@ -157,6 +169,22 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         updatePollingState()
     }
     
+    private func loadLogFilterSettings() {
+        let d = UserDefaults.standard
+        logFilters = d.data(forKey: "logFilters").flatMap { try? JSONDecoder().decode([LogFilter].self, from: $0) } ?? []
+        isLogAutoClear = d.object(forKey: "logAutoClear") as? Bool ?? true
+    }
+
+    func setLogFilters(_ filters: [LogFilter]) {
+        logFilters = filters
+        UserDefaults.standard.set(try? JSONEncoder().encode(filters), forKey: "logFilters")
+    }
+
+    func toggleLogAutoClear() {
+        isLogAutoClear.toggle()
+        UserDefaults.standard.set(isLogAutoClear, forKey: "logAutoClear")
+    }
+
     private func loadDNSSetting() {
         isDNSEnabled = UserDefaults.standard.object(forKey: "dnsEnabled") as? Bool ?? true
     }
@@ -203,6 +231,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     private func profileStartupKey(_ name: String) -> String { "profile.\(name).runAtStartup" }
     private func profileDNSKey(_ name: String) -> String { "profile.\(name).dnsEnabled" }
     private func profileDefaultProxyKey(_ name: String) -> String { "profile.\(name).defaultProxyId" }
+    private func profileLogFiltersKey(_ name: String) -> String { "profile.\(name).logFilters" }
+    private func profileAutoClearKey(_ name: String) -> String { "profile.\(name).logAutoClear" }
 
     private func loadProfiles() {
         let d = UserDefaults.standard
@@ -228,6 +258,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         d.set(d.bool(forKey: "runAtStartup"), forKey: profileStartupKey(name))
         d.set(isDNSEnabled, forKey: profileDNSKey(name))
         if let id = defaultProxyId { d.set(id, forKey: profileDefaultProxyKey(name)) } else { d.removeObject(forKey: profileDefaultProxyKey(name)) }
+        d.set(d.data(forKey: "logFilters"), forKey: profileLogFiltersKey(name))
+        d.set(isLogAutoClear, forKey: profileAutoClearKey(name))
     }
 
     // load a profile's snapshot into the live working keys
@@ -247,6 +279,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         // DNS is on by default, also for profiles saved before the setting existed
         d.set(d.object(forKey: profileDNSKey(name)) as? Bool ?? true, forKey: "dnsEnabled")
         if let id = d.string(forKey: profileDefaultProxyKey(name)) { d.set(id, forKey: "defaultProxyId") } else { d.removeObject(forKey: "defaultProxyId") }
+        // no filters and auto clear on, also for profiles saved before these existed
+        d.set(d.data(forKey: profileLogFiltersKey(name)), forKey: "logFilters")
+        d.set(d.object(forKey: profileAutoClearKey(name)) as? Bool ?? true, forKey: "logAutoClear")
     }
 
     // reload in-memory state from the working keys and push it to the extension
@@ -255,6 +290,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         loadTrafficLoggingSetting()
         loadDNSSetting()
         loadDefaultProxySetting()
+        loadLogFilterSettings()
         // window-close behaviour is read live from the key, only startup needs applying
         LoginItem.applyToSystem(UserDefaults.standard.bool(forKey: "runAtStartup"))
         if let session = tunnelSession {
@@ -299,6 +335,10 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         d.set(d.object(forKey: profileStartupKey(old)), forKey: profileStartupKey(new))
         d.set(d.object(forKey: profileDNSKey(old)), forKey: profileDNSKey(new))
         d.set(d.object(forKey: profileDefaultProxyKey(old)), forKey: profileDefaultProxyKey(new))
+        d.set(d.object(forKey: profileLogFiltersKey(old)), forKey: profileLogFiltersKey(new))
+        d.set(d.object(forKey: profileAutoClearKey(old)), forKey: profileAutoClearKey(new))
+        d.removeObject(forKey: profileLogFiltersKey(old))
+        d.removeObject(forKey: profileAutoClearKey(old))
         d.removeObject(forKey: profileConfigsKey(old))
         d.removeObject(forKey: profileRulesKey(old))
         d.removeObject(forKey: profileLoggingKey(old))
@@ -328,6 +368,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         d.removeObject(forKey: profileStartupKey(name))
         d.removeObject(forKey: profileDNSKey(name))
         d.removeObject(forKey: profileDefaultProxyKey(name))
+        d.removeObject(forKey: profileLogFiltersKey(name))
+        d.removeObject(forKey: profileAutoClearKey(name))
         profiles.removeAll { $0 == name }
         d.set(profiles, forKey: "profiles")
     }
@@ -348,7 +390,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             "dnsEnabled": d.object(forKey: profileDNSKey(name)) as? Bool ?? true,
             "defaultProxyId": d.string(forKey: profileDefaultProxyKey(name)) ?? NSNull(),
             "proxyConfigs": configsJSON,
-            "proxyRules": d.array(forKey: profileRulesKey(name)) ?? []
+            "proxyRules": d.array(forKey: profileRulesKey(name)) ?? [],
+            "logFilters": d.data(forKey: profileLogFiltersKey(name)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [],
+            "logAutoClear": d.object(forKey: profileAutoClearKey(name)) as? Bool ?? true
         ]
         return try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
     }
@@ -376,6 +420,13 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         d.set(obj["runAtStartup"] as? Bool ?? false, forKey: profileStartupKey(name))
         d.set(obj["dnsEnabled"] as? Bool ?? true, forKey: profileDNSKey(name))
         if let id = obj["defaultProxyId"] as? String, !id.isEmpty { d.set(id, forKey: profileDefaultProxyKey(name)) } else { d.removeObject(forKey: profileDefaultProxyKey(name)) }
+        // filters go through the decoder, so a malformed entry in the file is dropped instead of stored
+        let filters = (obj["logFilters"] as? [Any] ?? []).compactMap { item -> LogFilter? in
+            guard let data = try? JSONSerialization.data(withJSONObject: item) else { return nil }
+            return try? JSONDecoder().decode(LogFilter.self, from: data)
+        }
+        d.set(try? JSONEncoder().encode(filters), forKey: profileLogFiltersKey(name))
+        d.set(obj["logAutoClear"] as? Bool ?? true, forKey: profileAutoClearKey(name))
 
         profiles.append(name)
         d.set(profiles, forKey: "profiles")
@@ -461,6 +512,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             }
         }
         proxyConfigs.removeAll { $0.id == config.id }
+        removeFromChains(config.id)
         saveProxyConfigs()
         if defaultProxyId == config.id {
             // the next proxy takes over as the default
@@ -473,6 +525,36 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         }
     }
     
+    // the proxies that are not chains, the ones a chain is made of
+    var ordinaryProxies: [ProxyConfig] { proxyConfigs.filter { !$0.isChain } }
+
+    // rules that go Direct and chains that are deleted or shortened when this proxy is deleted. the delete
+    // dialog and the deletion both use ProxyChain.chainsLosing, so the dialog says what will happen
+    func removalImpact(of config: ProxyConfig) -> (rules: Int, deletedChains: Int, shortenedChains: Int) {
+        let losing = ProxyChain.chainsLosing(config.id, in: proxyConfigs)
+        let deleted = losing.filter { $0.remaining.count < ProxyChain.minHops }
+        let rules = rulesUsingProxy(id: config.id) + deleted.reduce(0) { $0 + rulesUsingProxy(id: $1.chain.id) }
+        return (rules, deleted.count, losing.count - deleted.count)
+    }
+
+    // a deleted proxy leaves every chain it was in. a chain that is then too short is deleted as well, with
+    // its rules set to Direct, like any other proxy
+    private func removeFromChains(_ id: String) {
+        for (chain, remaining) in ProxyChain.chainsLosing(id, in: proxyConfigs) {
+            if remaining.count >= ProxyChain.minHops {
+                var shorter = chain
+                shorter.chain = remaining
+                updateChain(shorter)
+            } else {
+                removeProxyConfig(chain)
+            }
+        }
+    }
+
+    private func updateChain(_ chain: ProxyConfig) {
+        if let index = proxyConfigs.firstIndex(where: { $0.id == chain.id }) { proxyConfigs[index] = chain }
+    }
+
     private func installAndStartProxy() {
         // Stop any existing tunnel first so macOS replaces the running extension
         // binary with the newly installed one instead of reusing the old cached process.
@@ -786,8 +868,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     private func appendConnections(_ items: [ConnectionLog]) {
         guard !items.isEmpty else { return }
         connections.append(contentsOf: items)
-        if connections.count > maxLogEntries {
-            connections.removeFirst(connections.count - trimToEntries)
+        let cap = isLogAutoClear ? maxLogEntries : maxKeptConnections
+        if connections.count > cap {
+            connections.removeFirst(connections.count - cap * 4 / 5)
         }
     }
 
@@ -809,6 +892,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
               let proxy = log["proxy"] else {
             return nil
         }
+        guard LogFilter.passes(logFilters, proto: proto, process: process, destination: dest, port: port, proxy: proxy) else { return nil }
 
         connectionIdCounter &+= 1
         return ConnectionLog(
@@ -839,19 +923,11 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     }
 
     func sendProxyConfigsToExtension(session: NETunnelProviderSession) {
-        let configsArray: [[String: Any]] = proxyConfigs.map { config in
-            var dict: [String: Any] = [
-                "id": config.id,
-                "proxyType": config.type,
-                "proxyHost": config.host,
-                "proxyPort": config.port,
-                "sendDomainToProxy": config.sendDomain
-            ]
-            if let u = config.username { dict["proxyUsername"] = u }
-            if let p = config.password { dict["proxyPassword"] = p }
-            return dict
+        // a broken chain is not sent, so a rule that uses it goes direct. say so where the user looks
+        for problem in ProxyChain.problems(in: proxyConfigs) {
+            addLog("ERROR", "\(problem). Rules that use it go direct.")
         }
-        let message: [String: Any] = ["action": "setProxyConfigs", "configs": configsArray]
+        let message: [String: Any] = ["action": "setProxyConfigs", "configs": ProxyChain.messages(proxyConfigs)]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else {
             addLog("ERROR", "Failed to encode proxy configs")
             return
@@ -924,3 +1000,5 @@ extension ProxyBridgeViewModel: OSSystemExtensionRequestDelegate {
         return .replace
     }
 }
+
+extension ProxyBridgeViewModel.ProxyConfig: ProxyEntry {}
